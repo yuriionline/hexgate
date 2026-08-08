@@ -1,0 +1,137 @@
+/*
+ * Hexgate — token layer.
+ *
+ * The world is rack-mounted equipment: a graphite chassis, engraved labels,
+ * and two signal colours that mean something. Amber is the machine you are
+ * standing next to; teal is the machine at the other end of the wire. Colour
+ * is never decoration here — it answers "which end am I touching?" at a glance.
+ */
+
+@font-face {
+  font-family: 'Archivo';
+  src: url('../fonts/archivo-variable.woff2') format('woff2-variations');
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Commit Mono';
+  src: url('../fonts/commit-mono-latin-400-normal.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Commit Mono';
+  src: url('../fonts/commit-mono-latin-700-normal.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  /* ---- chassis -------------------------------------------------------- */
+  --ink-900: #07090a; /* deepest: behind everything, modal scrim base */
+  --ink-800: #0d1112; /* app ground */
+  --ink-700: #121718; /* pane ground */
+  --ink-600: #171d1f; /* raised: toolbars, headers, menus */
+  --ink-500: #1d2426; /* row hover, input wells */
+  --ink-400: #253032; /* hairlines and dividers */
+  --ink-300: #33403f; /* strong hairline, disabled edges */
+
+  /* ---- engraving ------------------------------------------------------ */
+  /* Every value here clears 4.5:1 against the lightest ground it can land on
+     (--ink-500, the row-hover fill). Measured, not guessed. */
+  --text-bright: #eef4f3; /* 15.9:1 on --ink-700 */
+  --text: #ccd8d6; /* 12.4:1 */
+  --text-dim: #8b9c9a; /* 6.3:1 */
+  --text-faint: #7d908d; /* 5.4:1 — the floor for any real text */
+
+  /* ---- signals -------------------------------------------------------- */
+  --host: #e9a23b; /* this machine */
+  --host-deep: #6a4a17;
+  --host-wash: rgb(233 162 59 / 11%);
+
+  --remote: #3fc7b4; /* the far machine */
+  --remote-deep: #14514a;
+  --remote-wash: rgb(63 199 180 / 11%);
+
+  --danger: #f2666b;
+  --danger-deep: #5d1f22;
+  --danger-wash: rgb(242 102 107 / 12%);
+
+  --caution: #e9a23b;
+  --good: #7bd88f;
+
+  /* Set per-pane; every interactive accent inside a pane reads from these. */
+  --sig: var(--remote);
+  --sig-deep: var(--remote-deep);
+  --sig-wash: var(--remote-wash);
+
+  /* ---- type ----------------------------------------------------------- */
+  --face-ui: 'Archivo', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --face-data: 'Commit Mono', ui-monospace, 'SF Mono', 'Cascadia Mono', 'Consolas', monospace;
+
+  --t-micro: 0.6875rem; /* engraved labels */
+  --t-small: 0.75rem;
+  --t-base: 0.8125rem; /* the listing lives here */
+  --t-body: 0.875rem;
+  --t-lead: 1rem;
+  --t-title: 1.25rem;
+  --t-display: 1.75rem;
+
+  /* ---- rhythm --------------------------------------------------------- */
+  --s1: 0.25rem;
+  --s2: 0.5rem;
+  --s3: 0.75rem;
+  --s4: 1rem;
+  --s5: 1.5rem;
+  --s6: 2rem;
+  --s7: 3rem;
+
+  --row-h: 30px;
+  --rail-h: 46px;
+  --bar-h: 38px;
+
+  --r-sm: 3px;
+  --r-md: 5px;
+  --r-lg: 8px;
+
+  /* ---- depth: real offset, real blur ---------------------------------- */
+  --lift-1: 0 1px 2px rgb(0 0 0 / 40%);
+  --lift-2: 0 6px 16px -4px rgb(0 0 0 / 55%), 0 2px 4px rgb(0 0 0 / 35%);
+  --lift-3: 0 24px 48px -12px rgb(0 0 0 / 70%), 0 8px 16px -8px rgb(0 0 0 / 45%);
+
+  /* ---- motion --------------------------------------------------------- */
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-snap: cubic-bezier(0.3, 0.9, 0.2, 1);
+  --fast: 110ms;
+  --mid: 220ms;
+  --slow: 420ms;
+}
+
+/* The host pane repaints its own signal hue. */
+[data-side='host'] {
+  --sig: var(--host);
+  --sig-deep: var(--host-deep);
+  --sig-wash: var(--host-wash);
+}
+
+[data-side='remote'] {
+  --sig: var(--remote);
+  --sig-deep: var(--remote-deep);
+  --sig-wash: var(--remote-wash);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

@@ -1,0 +1,16 @@
+Options -Indexes
+DirectoryIndex index.php
+
+<IfModule mod_authz_core.c>
+    <FilesMatch "^(config(?:\.sample)?\.php|bootstrap\.php|README\.md|LICENSE)$">
+        Require all denied
+    </FilesMatch>
+
+</IfModule>
+
+<IfModule !mod_authz_core.c>
+    <FilesMatch "^(config(?:\.sample)?\.php|bootstrap\.php|README\.md|LICENSE)$">
+        Order allow,deny
+        Deny from all
+    </FilesMatch>
+</IfModule>
