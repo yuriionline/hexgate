@@ -5,9 +5,16 @@
  * and every dialog that is not a pane's own business.
  */
 
-import { $, $$, el, bytes, fullDate, P, perms, MOD, modKey, uid } from './util.js';
-import { icon, iconEl } from './icons.js';
-import { api, setCsrf, downloadViaForm, streamUrl } from './api.js';
+import { $, $$, el, bytes, fullDate, P, perms, MOD, modKey, uid } from './module.php?m=util.js&v=__HEXGATE_V__';
+import { icon, iconEl } from './module.php?m=icons.js&v=__HEXGATE_V__';
+import { api, setCsrf, downloadViaForm, streamUrl } from './module.php?m=api.js&v=__HEXGATE_V__';
+import * as channel from './module.php?m=channel.js&v=__HEXGATE_V__';
+import {
+  LocalChannel,
+  LOCAL_CHANNEL,
+  localSupported,
+  localUnsupportedReason,
+} from './module.php?m=local.js&v=__HEXGATE_V__';
 import {
   status,
   toast,
@@ -19,12 +26,12 @@ import {
   closeMenu,
   closeDialog,
   hasDialog,
-} from './ui.js';
-import { Pane } from './pane.js';
-import { Transfers } from './transfers.js';
-import { Editor } from './editor.js';
-import { openConnectDialog } from './connect.js';
-import { wirePane, wireWindowDrop } from './dnd.js';
+} from './module.php?m=ui.js&v=__HEXGATE_V__';
+import { Pane } from './module.php?m=pane.js&v=__HEXGATE_V__';
+import { Transfers } from './module.php?m=transfers.js&v=__HEXGATE_V__';
+import { Editor } from './module.php?m=editor.js&v=__HEXGATE_V__';
+import { openConnectDialog } from './module.php?m=connect.js&v=__HEXGATE_V__';
+import { wirePane, wireWindowDrop } from './module.php?m=dnd.js&v=__HEXGATE_V__';
 
 class App {
   constructor(boot) {
@@ -74,6 +81,87 @@ class App {
 
     this.panes.remote.render();
     this.panes.remote.syncToolbar();
+    this.syncSourceSwitch();
+  }
+
+  /* ---- this computer --------------------------------------------------- */
+
+  /**
+   * Swap the host pane between the server Hexgate runs on and the machine the
+   * browser is on. The browser hands out one folder at a time and only after an
+   * explicit gesture, so picking is part of switching.
+   */
+  async setHostSource(pane, source) {
+    if (!pane.isHost) return;
+
+    if (source === 'server') {
+      if (!pane.isBrowser) return;
+      channel.unregisterLocal();
+      this.localChannel = null;
+
+      if (this.boot.hostEnabled) {
+        await pane.connect('local', { name: 'This server', protocol: 'local', home: '/' });
+      } else {
+        pane.disconnect();
+      }
+      this.syncSourceSwitch();
+      status('Showing the server Hexgate runs on.');
+      return;
+    }
+
+    if (!localSupported()) {
+      const why = localUnsupportedReason();
+      toast(why.title, why.hint, 'warn', 8000);
+      this.syncSourceSwitch();
+      return;
+    }
+
+    let local;
+    try {
+      local = await LocalChannel.pick();
+    } catch (err) {
+      // Dismissing the picker is a decision, not a failure.
+      if (err?.name !== 'AbortError') toastError(err);
+      this.syncSourceSwitch();
+      return;
+    }
+
+    this.localChannel = local;
+    channel.registerLocal(local);
+
+    await pane.connect(LOCAL_CHANNEL, {
+      name: local.name,
+      protocol: 'local',
+      label: `${local.name} · this computer`,
+      home: '/',
+    });
+
+    this.syncSourceSwitch();
+    status(`Showing ${local.name} from this computer.`, 'good');
+  }
+
+  /** Keep the switch, and its availability, in step with the pane. */
+  syncSourceSwitch() {
+    const pane = this.panes.host;
+    const box = pane?.el.source;
+    if (!box) return;
+
+    const active = pane.isBrowser ? 'computer' : 'server';
+    box.querySelectorAll('[data-source]').forEach((btn) => {
+      btn.setAttribute('aria-pressed', btn.dataset.source === active ? 'true' : 'false');
+    });
+
+    const serverBtn = box.querySelector('[data-source="server"]');
+    if (serverBtn && !this.boot.hostEnabled) {
+      serverBtn.disabled = !pane.isBrowser;
+      serverBtn.title = 'The host filesystem is switched off in config.php.';
+    }
+
+    const computerBtn = box.querySelector('[data-source="computer"]');
+    if (computerBtn && !localSupported()) {
+      const why = localUnsupportedReason();
+      computerBtn.title = `${why.title} ${why.hint}`;
+    }
   }
 
   wireRail() {
@@ -113,7 +201,8 @@ class App {
         }));
         input.value = '';
         if (files.length && pane?.connected) {
-          this.transfers.uploadFiles(pane, pane.path, files);
+          // Sends to a server, or copies onto this machine, as the pane requires.
+          this.transfers.acceptFiles(pane, pane.path, files);
         }
       });
     };
@@ -279,7 +368,8 @@ class App {
     if (!result) return;
 
     // Replacing a live connection should not leak the old one server-side.
-    if (target.connected && target.channel !== 'local') {
+    // A browser-side channel has nothing to release.
+    if (target.connected && target.channel !== 'local' && !channel.isLocal(target.channel)) {
       api.disconnect(target.channel).catch(() => {});
     }
 
@@ -345,11 +435,31 @@ class App {
     this.downloadEntry(pane, entry);
   }
 
-  downloadEntry(pane, entry) {
+  async downloadEntry(pane, entry) {
     if (entry.dir) {
       this.downloadZip(pane, [entry]);
       return;
     }
+
+    // A file already on this machine is saved with the browser's own dialog
+    // rather than fetched from a server that cannot see it.
+    const local = channel.localChannel(pane.channel);
+    if (local) {
+      try {
+        const file = await local.getFile(entry.path);
+        const url = URL.createObjectURL(file);
+        const link = el('a', { href: url, download: entry.name, style: 'display:none' });
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+        status(`Saved a copy of ${entry.name}.`);
+      } catch (err) {
+        toastError(err);
+      }
+      return;
+    }
+
     const link = el('a', {
       href: streamUrl('download', { channel: pane.channel, path: entry.path }),
       download: entry.name,
@@ -373,6 +483,18 @@ class App {
   }
 
   downloadZip(pane, items) {
+    // Zipping happens on the server; a folder on this machine is already where
+    // the operator wants it, so say so rather than failing silently.
+    if (channel.isLocal(pane.channel)) {
+      toast(
+        'These files are already on this computer.',
+        'Drag them to the other pane to send them to a server.',
+        'info',
+        5000,
+      );
+      return;
+    }
+
     const name =
       items.length === 1 ? items[0].name : `${P.basename(pane.path) || 'hexgate'}-selection`;
 
@@ -416,8 +538,10 @@ class App {
     if (!name) return;
 
     try {
-      await api.mkdir(pane.channel, pane.path, name);
-      await pane.reload({ keepSelection: false });
+      await pane.withBusy(`Creating ${name}…`, async () => {
+        await channel.mkdir(pane.channel, pane.path, name);
+        await pane.reload({ keepSelection: false });
+      });
       const index = pane.entries.findIndex((e) => e.name === name);
       if (index >= 0) {
         pane.selectOnly(index);
@@ -443,8 +567,10 @@ class App {
     if (!name) return;
 
     try {
-      await api.touch(pane.channel, pane.path, name);
-      await pane.reload({ keepSelection: false });
+      await pane.withBusy(`Creating ${name}…`, async () => {
+        await channel.touch(pane.channel, pane.path, name);
+        await pane.reload({ keepSelection: false });
+      });
       const entry = pane.entries.find((e) => e.name === name);
       if (entry) this.editor.openFile(pane, entry);
       status(`Created ${name}.`, 'good');
@@ -483,8 +609,10 @@ class App {
     if (!name || name === entry.name) return;
 
     try {
-      await api.rename(pane.channel, entry.path, name);
-      await pane.reload();
+      await pane.withBusy(`Renaming ${entry.name}…`, async () => {
+        await channel.rename(pane.channel, entry.path, name);
+        await pane.reload();
+      });
       status(`Renamed to ${name}.`, 'good');
     } catch (err) {
       toastError(err);
@@ -526,12 +654,14 @@ class App {
     status(`Deleting ${items.length} item${items.length === 1 ? '' : 's'}…`);
 
     try {
-      const result = await api.remove(
-        pane.channel,
-        items.map((i) => ({ path: i.path, dir: !!i.dir })),
-      );
-
-      await pane.reload({ keepSelection: false });
+      const result = await pane.withBusy('', async () => {
+        const response = await channel.remove(
+          pane.channel,
+          items.map((i) => ({ path: i.path, dir: !!i.dir })),
+        );
+        await pane.reload({ keepSelection: false });
+        return response;
+      });
 
       if (result.failed?.length) {
         toast(
@@ -733,14 +863,16 @@ class App {
     if (!result) return;
 
     try {
-      const response = await api.chmod(
-        pane.channel,
-        items.map((i) => ({ path: i.path, dir: !!i.dir })),
-        result.mode,
-        result.recursive,
-      );
-
-      await pane.reload();
+      const response = await pane.withBusy(`Applying ${result.mode}…`, async () => {
+        const changed = await channel.chmod(
+          pane.channel,
+          items.map((i) => ({ path: i.path, dir: !!i.dir })),
+          result.mode,
+          result.recursive,
+        );
+        await pane.reload();
+        return changed;
+      });
 
       if (response.failed?.length) {
         toast(
@@ -915,7 +1047,7 @@ class App {
 
     let collisions = [];
     try {
-      const result = await api.exists(pane.channel, dir, names);
+      const result = await channel.exists(pane.channel, dir, names);
       collisions = result.collisions || [];
     } catch {
       return 'rename';

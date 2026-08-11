@@ -24,10 +24,23 @@ final class WebdavChannel implements Channel
         private readonly bool $verifyPeer = true,
         private readonly ?string $startPath = null,
         private readonly int $timeout = 30,
+        // Appended, never inserted: positional callers keep their meaning.
+        ?int $port = null,
     ) {
         $url = trim($url);
         if (!preg_match('#^https?://#i', $url)) {
             $url = 'https://' . $url;
+        }
+        if ($port !== null) {
+            if ($port < 1 || $port > 65535) {
+                throw new ChannelException('That port is not valid.', 'Enter a number from 1 to 65535.', 400);
+            }
+            $url = (string) preg_replace_callback(
+                '~^(https?://)((?:[^@/?#]+@)?)(\[[^\]]+\]|[^:/?#]+)(?::\d+)?~i',
+                static fn (array $match): string => $match[1] . $match[2] . $match[3] . ':' . $port,
+                $url,
+                1,
+            );
         }
         $this->base = rtrim($url, '/');
 

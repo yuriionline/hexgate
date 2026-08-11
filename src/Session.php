@@ -232,6 +232,7 @@ final class Session
             ),
             'webdav' => new WebdavChannel(
                 url: (string) $d['url'],
+                port: ($d['port'] ?? 0) > 0 ? (int) $d['port'] : null,
                 username: (string) ($d['username'] ?? ''),
                 password: (string) ($d['password'] ?? ''),
                 verifyPeer: ($d['verifyPeer'] ?? true) !== false,

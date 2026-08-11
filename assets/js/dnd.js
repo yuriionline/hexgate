@@ -11,8 +11,9 @@
  *      single file, so the ghost tells the truth about that.
  */
 
-import { $, el, P, throttle } from './util.js';
-import { icon } from './icons.js';
+import { $, el, P, throttle } from './module.php?m=util.js&v=__HEXGATE_V__';
+import { icon } from './module.php?m=icons.js&v=__HEXGATE_V__';
+import { isLocal } from './module.php?m=channel.js&v=__HEXGATE_V__';
 
 /** The current internal drag, or null. */
 let payload = null;
@@ -129,7 +130,8 @@ export function wirePane(pane, app) {
 
     // Native drag-out to the desktop works for exactly one file, and only in
     // Chromium. Advertising it for a folder or a multi-selection would lie.
-    if (items.length === 1 && !items[0].dir) {
+    // A file already on this machine has no server URL to hand over.
+    if (items.length === 1 && !items[0].dir && !isLocal(pane.channel)) {
       const url = new URL(
         `api.php?action=download&channel=${encodeURIComponent(pane.channel)}&path=${encodeURIComponent(items[0].path)}`,
         location.href,
@@ -269,7 +271,7 @@ export function wirePane(pane, app) {
     const files = await readDropped(e.dataTransfer);
     if (files.length === 0) return;
 
-    app.transfers.uploadFiles(pane, targetDir, files);
+    app.transfers.acceptFiles(pane, targetDir, files);
   });
 }
 
@@ -345,6 +347,6 @@ export function wireWindowDrop(app) {
     if (!pane?.connected) return;
 
     const files = await readDropped(e.dataTransfer);
-    if (files.length) app.transfers.uploadFiles(pane, pane.path, files);
+    if (files.length) app.transfers.acceptFiles(pane, pane.path, files);
   });
 }

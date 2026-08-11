@@ -4,10 +4,10 @@
  * shell coordinates the two.
  */
 
-import { $, el, bytes, when, fullDate, P, compareNames, throttle } from './util.js';
-import { icon, iconEl, iconFor } from './icons.js';
-import { api } from './api.js';
-import { status, toastError } from './ui.js';
+import { $, el, bytes, when, fullDate, P, compareNames, throttle } from './module.php?m=util.js&v=__HEXGATE_V__';
+import { icon, iconEl, iconFor } from './module.php?m=icons.js&v=__HEXGATE_V__';
+import * as channel from './module.php?m=channel.js&v=__HEXGATE_V__';
+import { status, toastError } from './module.php?m=ui.js&v=__HEXGATE_V__';
 
 const SORTS = {
   name: (a, b) => compareNames(a.name, b.name),
@@ -51,7 +51,13 @@ export class Pane {
       proto: root.querySelector('[data-el="proto"]'),
       tally: root.querySelector('[data-el="tally"]'),
       usage: root.querySelector('[data-el="usage"]'),
+      progress: root.querySelector('[data-el="progress"]'),
+      source: root.querySelector('[data-el="source"]'),
     };
+
+    // Counted, not a boolean: two overlapping actions must not let the first
+    // one to finish switch the indicator off while the second is still running.
+    this.busyCount = 0;
 
     this.bindToolbar();
     this.bindListing();
@@ -68,13 +74,60 @@ export class Pane {
     return this.side === 'host';
   }
 
+  /* ------------------------------------------------------------- progress */
+
+  /**
+   * Show work in flight on this pane. Returns the matching `done` callback.
+   *
+   * A rename or mkdir is one round trip plus a reload, which on a distant FTP
+   * or WebDAV server is long enough to look like nothing happened. This is the
+   * acknowledgement for that gap.
+   */
+  busy(message = '') {
+    this.busyCount += 1;
+    this.syncProgress();
+    if (message) status(message);
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.busyCount = Math.max(0, this.busyCount - 1);
+      this.syncProgress();
+    };
+  }
+
+  syncProgress() {
+    const bar = this.el.progress;
+    if (!bar) return;
+    const on = this.busyCount > 0;
+    bar.hidden = !on;
+    this.root.dataset.busy = on ? 'true' : 'false';
+  }
+
+  /** Run `work` with the pane marked busy, whatever the outcome. */
+  async withBusy(message, work) {
+    const done = this.busy(message);
+    try {
+      return await work();
+    } finally {
+      done();
+    }
+  }
+
   can(capability) {
     return this.capabilities.includes(capability);
   }
 
   get name() {
     if (!this.connected) return 'Not connected';
+    if (this.isBrowser) return this.connection?.name || 'This computer';
     return this.connection?.name || (this.isHost ? 'This server' : 'Remote');
+  }
+
+  /** True when this pane is showing the machine the browser is running on. */
+  get isBrowser() {
+    return this.channel === 'browser';
   }
 
   /* -------------------------------------------------------------- binding */
@@ -93,6 +146,10 @@ export class Pane {
     on('pane-connect', () => this.app.openConnect(this));
     on('pane-disconnect', () => this.app.disconnectPane(this));
     on('pane-maximize', (e) => this.app.toggleSolo(this, e.currentTarget));
+
+    this.el.source?.querySelectorAll('[data-source]').forEach((btn) => {
+      btn.addEventListener('click', () => this.app.setHostSource(this, btn.dataset.source));
+    });
 
     this.el.crumbs.addEventListener('click', (e) => {
       const crumb = e.target.closest('[data-path]');
@@ -393,7 +450,7 @@ export class Pane {
     this.setLoading(true);
 
     try {
-      const { listing } = await api.list(this.channel, target);
+      const { listing } = await channel.list(this.channel, target);
       if (token !== this.loadToken) return;
 
       if (!replaceHistory && this.path !== listing.path) {
@@ -421,7 +478,15 @@ export class Pane {
 
   applyListing(listing, resetHistory = false) {
     this.path = listing.path;
-    this.entries = listing.entries;
+    this.entries = (listing.entries || []).map((entry) => ({
+      ...entry,
+      name: entry.name ?? '',
+      size: Number.isFinite(Number(entry.size)) ? Number(entry.size) : 0,
+      mtime: Number.isFinite(Number(entry.mtime)) && Number(entry.mtime) > 0 ? Number(entry.mtime) : null,
+      modeText: entry.modeText ?? null,
+      rwx: entry.rwx ?? null,
+      target: entry.target ?? null,
+    }));
     this.capabilities = listing.capabilities || [];
     this.protocol = listing.protocol || this.protocol;
     this.summary = listing.summary;
@@ -453,11 +518,19 @@ export class Pane {
     this.setLoading(true);
 
     try {
-      const { listing } = await api.list(this.channel, this.path);
+      const { listing } = await channel.list(this.channel, this.path);
       if (token !== this.loadToken) return;
 
       this.path = listing.path;
-      this.entries = listing.entries;
+      this.entries = (listing.entries || []).map((entry) => ({
+        ...entry,
+        name: entry.name ?? '',
+        size: Number.isFinite(Number(entry.size)) ? Number(entry.size) : 0,
+        mtime: Number.isFinite(Number(entry.mtime)) && Number(entry.mtime) > 0 ? Number(entry.mtime) : null,
+        modeText: entry.modeText ?? null,
+        rwx: entry.rwx ?? null,
+        target: entry.target ?? null,
+      }));
       this.capabilities = listing.capabilities || [];
       this.summary = listing.summary;
       this.sortEntries();
@@ -487,21 +560,26 @@ export class Pane {
     }
   }
 
+  /**
+   * Navigation loading. Routed through the same counter as file actions so a
+   * folder load and a rename read as one indicator rather than two competing
+   * ones stacked on the same pane.
+   */
   setLoading(on) {
     this.loading = on;
-    let scan = this.root.querySelector('.scan');
-    if (on && !scan) {
-      scan = el('div', { class: 'scan' });
-      this.root.querySelector('.pane__bar').after(scan);
-    } else if (!on && scan) {
-      scan.remove();
+    if (on) {
+      this.releaseLoading?.();
+      this.releaseLoading = this.busy();
+    } else {
+      this.releaseLoading?.();
+      this.releaseLoading = null;
     }
   }
 
   async refreshUsage() {
     if (!this.connected) return;
     try {
-      const { usage } = await api.usage(this.channel, this.path);
+      const { usage } = await channel.usage(this.channel, this.path);
       this.renderUsage(usage);
     } catch {
       this.renderUsage(null);
@@ -529,7 +607,7 @@ export class Pane {
     const token = ++this.loadToken;
     this.setLoading(true);
     try {
-      const { listing } = await api.list(this.channel, path);
+      const { listing } = await channel.list(this.channel, path);
       if (token !== this.loadToken) return;
       this.applyListing(listing);
     } catch (err) {
@@ -678,12 +756,14 @@ export class Pane {
 
     const grid = el('div', { class: 'listing__grid', role: 'rowgroup' });
 
-    grid.append(
+    grid.append(el(
+      'div',
+      { class: 'listing__head', role: 'row' },
       this.columnHead('name', 'Name'),
       this.columnHead('size', 'Size', true),
       this.columnHead('mtime', 'Modified', false, 'mtime'),
       hasMode ? this.columnHead('mode', 'Perms', true, 'mode') : null,
-    );
+    ));
 
     if (this.path !== '/') {
       grid.append(this.upRow(hasMode));
@@ -722,7 +802,7 @@ export class Pane {
 
   upRow(hasMode) {
     const row = el('div', { class: 'row row--up', 'data-index': '-1', role: 'row', 'data-dir': 'true' });
-    row.append(
+    const cells = [
       el(
         'div',
         { class: 'cell', role: 'gridcell' },
@@ -731,7 +811,8 @@ export class Pane {
       el('div', { class: 'cell cell--num', role: 'gridcell', text: '' }),
       el('div', { class: 'cell cell--num cell--mtime', role: 'gridcell', text: '' }),
       hasMode ? el('div', { class: 'cell cell--mode', role: 'gridcell', text: '' }) : null,
-    );
+    ].filter(Boolean);
+    row.append(...cells);
     return row;
   }
 
@@ -749,7 +830,7 @@ export class Pane {
     const iconName = entry.link ? 'link' : iconFor(entry.dir ? 'dir' : entry.kind);
     const iconClass = `cell__icon cell__icon--${entry.dir ? 'dir' : entry.kind}`;
 
-    row.append(
+    const cells = [
       el(
         'div',
         { class: 'cell', role: 'gridcell', title: entry.link && entry.target ? `${entry.name} → ${entry.target}` : entry.name },
@@ -770,8 +851,8 @@ export class Pane {
       el('div', {
         class: 'cell cell--num cell--mtime',
         role: 'gridcell',
-        text: when(entry.mtime),
-        title: fullDate(entry.mtime),
+        text: entry.mtime ? when(entry.mtime) : '—',
+        title: entry.mtime ? fullDate(entry.mtime) : '',
       }),
       hasMode
         ? el('div', {
@@ -781,7 +862,8 @@ export class Pane {
             title: entry.rwx || '',
           })
         : null,
-    );
+    ].filter(Boolean);
+    row.append(...cells);
 
     return row;
   }
@@ -805,12 +887,22 @@ export class Pane {
 
   renderDisconnected() {
     if (this.isHost) {
+      // The host filesystem being off does not mean this pane is useless: the
+      // operator's own machine is still one gesture away.
       return el(
         'div',
         { class: 'pane__state' },
         iconEl('server', 34),
         el('h3', { text: 'The host filesystem is switched off' }),
-        el('p', { text: 'Set host_enabled to true in config.php to browse the machine Hexgate runs on.' }),
+        el('p', {
+          text: 'Set host_enabled to true in config.php to browse the machine Hexgate runs on, or open a folder from this computer.',
+        }),
+        el('button', {
+          class: 'btn btn--primary',
+          type: 'button',
+          html: `${icon('folder', 15)}<span>Open a folder from this computer</span>`,
+          onclick: () => this.app.setHostSource(this, 'computer'),
+        }),
       );
     }
 

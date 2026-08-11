@@ -6,10 +6,11 @@
  * build step, which is the constraint the whole project runs under.
  */
 
-import { $, el, bytes, P, fullDate } from './util.js';
-import { icon, iconEl } from './icons.js';
-import { api, streamUrl } from './api.js';
-import { toast, toastError, status, confirmDialog } from './ui.js';
+import { $, el, bytes, P, fullDate } from './module.php?m=util.js&v=__HEXGATE_V__';
+import { icon, iconEl } from './module.php?m=icons.js&v=__HEXGATE_V__';
+import { api, streamUrl } from './module.php?m=api.js&v=__HEXGATE_V__';
+import * as channel from './module.php?m=channel.js&v=__HEXGATE_V__';
+import { toast, toastError, status, confirmDialog } from './module.php?m=ui.js&v=__HEXGATE_V__';
 
 const MODE_PATH = 'assets/editor/mode/%N/%N.js';
 
@@ -94,7 +95,7 @@ export class Editor {
     const dismiss = toast('Opening file', entry.name, 'info', 0);
 
     try {
-      const file = await api.read(pane.channel, entry.path);
+      const file = await channel.read(pane.channel, entry.path);
       dismiss();
 
       if (file.binary) {
@@ -289,7 +290,21 @@ export class Editor {
     this.entry = entry;
     this.dirty = false;
 
-    const url = streamUrl('preview', { channel: pane.channel, path: entry.path });
+    // A file on this machine never goes to the server to be previewed; it is
+    // read straight into a blob URL, which is revoked when the viewer closes.
+    const local = channel.localChannel(pane.channel);
+    let url = streamUrl('preview', { channel: pane.channel, path: entry.path });
+    if (local) {
+      url = '';
+      local
+        .getFile(entry.path)
+        .then((file) => {
+          this.blobUrl = URL.createObjectURL(file);
+          const node = this.node?.querySelector('img, video, audio');
+          if (node) node.src = this.blobUrl;
+        })
+        .catch((err) => toastError(err));
+    }
     const kind = entry.kind;
 
     let media;
@@ -371,10 +386,10 @@ export class Editor {
 
     this.saving = true;
     const content = this.cm.getValue();
-    status(`Saving ${this.entry.name}…`);
+    const done = this.pane.busy(`Saving ${this.entry.name}…`);
 
     try {
-      const result = await api.save(this.pane.channel, this.entry.path, content, this.eol);
+      const result = await channel.save(this.pane.channel, this.entry.path, content, this.eol);
       this.original = content;
       this.dirty = false;
       this.node.dataset.dirty = 'false';
@@ -386,6 +401,7 @@ export class Editor {
     } catch (err) {
       toastError(err);
     } finally {
+      done();
       this.saving = false;
     }
   }
@@ -409,6 +425,12 @@ export class Editor {
   destroy() {
     if (this.onWindowKey) window.removeEventListener('keydown', this.onWindowKey, true);
     if (this.beforeUnload) window.removeEventListener('beforeunload', this.beforeUnload);
+
+    // A local preview holds an object URL open until it is revoked.
+    if (this.blobUrl) {
+      URL.revokeObjectURL(this.blobUrl);
+      this.blobUrl = null;
+    }
 
     this.node?.remove();
     this.node = null;

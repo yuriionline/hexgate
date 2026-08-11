@@ -14,11 +14,37 @@ $config = Config::get();
 $locked = !$session->isUnlocked();
 $version = '1.0.0';
 
+/**
+ * Newest mtime across the JS modules.
+ *
+ * `app.js` imports `./api.js` and friends as bare relative paths, so a version
+ * only on the entry script leaves every other module cached forever. One shared
+ * stamp on the whole module graph means editing any file invalidates all of it.
+ */
+function moduleVersion(): string
+{
+    static $stamp = null;
+    if ($stamp !== null) {
+        return $stamp;
+    }
+
+    $newest = 0;
+    foreach ((array) glob(__DIR__ . '/assets/js/*.js') as $file) {
+        $newest = max($newest, (int) @filemtime((string) $file));
+    }
+
+    return $stamp = (string) ($newest ?: time());
+}
+
 /** Cache-bust static assets on change without a build step. */
 function asset(string $path): string
 {
     $file = __DIR__ . '/' . ltrim($path, '/');
     $stamp = is_file($file) ? (string) filemtime($file) : '0';
+
+    if (str_starts_with($path, 'assets/js/')) {
+        $stamp = moduleVersion();
+    }
 
     return htmlspecialchars($path . '?v=' . $stamp, ENT_QUOTES);
 }
@@ -61,11 +87,12 @@ $boot = [
 <link rel="icon" href="<?= asset('assets/img/mark.svg') ?>" type="image/svg+xml">
 <link rel="preload" href="<?= asset('assets/fonts/commit-mono-latin-400-normal.woff2') ?>" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="<?= asset('assets/fonts/archivo-variable.woff2') ?>" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="<?= asset('assets/css/app.css') ?>">
 <link rel="stylesheet" href="<?= asset('assets/editor/lib/codemirror.css') ?>">
 <link rel="stylesheet" href="<?= asset('assets/editor/addon/dialog/dialog.css') ?>">
 <link rel="stylesheet" href="<?= asset('assets/editor/addon/fold/foldgutter.css') ?>">
 <link rel="stylesheet" href="<?= asset('assets/editor/addon/search/matchesonscrollbar.css') ?>">
+<!-- Last, so the chassis wins over CodeMirror's white default. -->
+<link rel="stylesheet" href="<?= asset('assets/css/app.css') ?>">
 </head>
 <body>
 <!--
@@ -120,7 +147,7 @@ $boot = [
   <header class="rail">
     <div class="brand">
       <?= icon('hexgate', 22, 'brand__mark') ?>
-      <span class="brand__name">Hexgate</span>
+      <span class="brand__name">HEXGATE</span>
     </div>
 
     <div class="switcher" role="group" aria-label="Which pane to show">
@@ -177,6 +204,12 @@ $boot = [
         <span class="pane__lamp" aria-hidden="true"></span>
         <span class="pane__proto" data-el="proto"><?= $side === 'host' ? 'HOST' : 'OFF' ?></span>
         <span class="pane__title" data-el="title"><?= $side === 'host' ? 'This server' : 'Not connected' ?></span>
+        <?php if ($side === 'host'): ?>
+        <div class="source" role="group" aria-label="Which machine this pane shows" data-el="source">
+          <button type="button" data-source="server" aria-pressed="true">Server</button>
+          <button type="button" data-source="computer" aria-pressed="false">My computer</button>
+        </div>
+        <?php endif; ?>
         <div class="pane__head-actions">
           <button class="icon-btn" type="button" data-act="pane-connect"
                   title="Connect this pane" aria-label="Connect this pane">
@@ -215,6 +248,10 @@ $boot = [
         <button class="icon-btn" type="button" data-act="refresh" disabled title="Refresh (F5)" aria-label="Refresh this pane">
           <?= icon('refresh', 15) ?>
         </button>
+
+        <div class="pane__progress" data-el="progress" hidden>
+          <span class="pane__progress-fill"></span>
+        </div>
       </div>
 
       <div class="listing" data-el="listing" tabindex="0" role="grid"
@@ -285,6 +322,6 @@ $boot = [
 <script src="<?= asset('assets/editor/addon/fold/indent-fold.js') ?>"></script>
 <script src="<?= asset('assets/editor/addon/fold/comment-fold.js') ?>"></script>
 <script src="<?= asset('assets/editor/keymap/sublime.js') ?>"></script>
-<script type="module" src="<?= asset('assets/js/app.js') ?>"></script>
+<script type="module" src="module.php?m=app.js&amp;v=<?= htmlspecialchars(moduleVersion(), ENT_QUOTES) ?>"></script>
 </body>
 </html>

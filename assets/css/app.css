@@ -28,6 +28,13 @@ body {
   overscroll-behavior: none;
 }
 
+/* Author-level display declarations such as `.warn { display:flex }` outrank
+   the browser's built-in [hidden] rule. Keep hidden UI out of layout regardless
+   of its component display mode. */
+[hidden] {
+  display: none !important;
+}
+
 button,
 input,
 select,
@@ -433,12 +440,29 @@ svg {
   background: var(--ink-800);
 }
 
+/* Explicit tracks: auto-placement would shift a pane into the wrong column as
+   soon as a sibling is collapsed. */
+.workspace > .pane[data-side='host'] {
+  grid-column: 1;
+}
+
+.workspace > .splitter {
+  grid-column: 2;
+}
+
+.workspace > .pane[data-side='remote'] {
+  grid-column: 3;
+}
+
+/* Widening one pane has to beat the inline grid the splitter writes, or a
+   dragged split would pin the pane at its old width and simply blank the other
+   side. The collapsed pane keeps its box so its scroll position survives. */
 .workspace[data-solo='host'] {
-  grid-template-columns: minmax(0, 1fr) 0 0;
+  grid-template-columns: minmax(0, 1fr) 0 0 !important;
 }
 
 .workspace[data-solo='remote'] {
-  grid-template-columns: 0 0 minmax(0, 1fr);
+  grid-template-columns: 0 0 minmax(0, 1fr) !important;
 }
 
 .workspace[data-solo] .splitter {
@@ -447,7 +471,8 @@ svg {
 
 .workspace[data-solo='host'] .pane[data-side='remote'],
 .workspace[data-solo='remote'] .pane[data-side='host'] {
-  display: none;
+  overflow: hidden;
+  visibility: hidden;
 }
 
 .splitter {
@@ -542,6 +567,48 @@ svg {
   min-width: 0;
 }
 
+/* Which machine the host pane is showing: the server Hexgate runs on, or the
+   computer the browser is on. Engraved plate switch, same family as .switcher. */
+.source {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+  margin-left: var(--s2);
+  padding: 2px;
+  border: 1px solid var(--ink-400);
+  border-radius: var(--r-md);
+  background: var(--ink-700);
+}
+
+.source button {
+  height: 20px;
+  padding: 0 var(--s2);
+  border-radius: 3px;
+  font-family: var(--face-data);
+  font-size: var(--t-micro);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  color: var(--text-faint);
+  transition: background var(--fast) var(--ease), color var(--fast) var(--ease);
+}
+
+.source button:hover {
+  color: var(--text);
+}
+
+.source button[aria-pressed='true'] {
+  background: var(--ink-500);
+  color: var(--sig);
+}
+
+.source button[disabled] {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 .pane__head-actions {
   display: flex;
   align-items: center;
@@ -552,6 +619,7 @@ svg {
 
 /* pane toolbar: the path */
 .pane__bar {
+  position: relative;
   display: flex;
   align-items: center;
   gap: var(--s1);
@@ -559,6 +627,36 @@ svg {
   border-bottom: 1px solid var(--ink-400);
   background: var(--ink-700);
   min-width: 0;
+}
+
+/* Work in flight on this pane: a hairline on the panel seam, in the pane's own
+   signal hue. It sits on the border so it never shifts the toolbar. */
+.pane__progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -1px;
+  height: 2px;
+  overflow: hidden;
+  background: color-mix(in oklab, var(--sig) 22%, transparent);
+  pointer-events: none;
+}
+
+.pane__progress-fill {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 34%;
+  background: var(--sig);
+  animation: scan 1.1s var(--ease) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pane__progress-fill {
+    width: 100%;
+    animation: none;
+    opacity: 0.7;
+  }
 }
 
 .crumbs {
@@ -637,32 +735,37 @@ svg {
 }
 
 .listing__grid {
-  display: grid;
   min-width: max-content;
   width: 100%;
+}
+
+.listing__head,
+.listing__grid > .row {
+  display: grid;
   grid-template-columns:
     minmax(180px, 1fr)
-    minmax(72px, max-content)
-    minmax(112px, max-content)
-    minmax(92px, max-content);
+    96px
+    128px
+    100px;
 }
 
-.pane[data-cols='2'] .listing__grid {
-  grid-template-columns: minmax(140px, 1fr) minmax(72px, max-content);
+.pane[data-cols='2'] .listing__head,
+.pane[data-cols='2'] .listing__grid > .row {
+  grid-template-columns: minmax(140px, 1fr) 96px;
 }
 
-.pane[data-cols='3'] .listing__grid {
-  grid-template-columns: minmax(160px, 1fr) minmax(72px, max-content) minmax(112px, max-content);
+.pane[data-cols='3'] .listing__head,
+.pane[data-cols='3'] .listing__grid > .row {
+  grid-template-columns: minmax(160px, 1fr) 96px 128px;
 }
 
 .listing__head {
-  display: contents;
-}
-
-.col-head {
   position: sticky;
   top: 0;
   z-index: 5;
+}
+
+.col-head {
   display: flex;
   align-items: center;
   gap: var(--s1);
@@ -708,10 +811,6 @@ svg {
 }
 
 /* rows */
-.row {
-  display: contents;
-}
-
 .cell {
   display: flex;
   align-items: center;
@@ -939,25 +1038,6 @@ svg {
   margin-top: -2px;
   overflow: hidden;
   z-index: 6;
-}
-
-.scan {
-  position: absolute;
-  inset: 0;
-  height: 2px;
-  overflow: hidden;
-  background: transparent;
-  z-index: 8;
-  pointer-events: none;
-}
-
-.scan::after {
-  content: '';
-  position: absolute;
-  inset-block: 0;
-  width: 38%;
-  background: linear-gradient(90deg, transparent, var(--sig), transparent);
-  animation: scan 1.05s var(--ease) infinite;
 }
 
 @keyframes scan {
@@ -1290,9 +1370,13 @@ svg {
   display: grid;
   place-items: center;
   padding: var(--s4);
-  background: rgb(4 6 7 / 72%);
-  backdrop-filter: blur(3px);
+  /* A viewport-sized backdrop blur made Chrome repaint both dense file grids
+     on every control change inside the sheet (≈188ms per protocol switch).
+     An opaque-enough graphite scrim gives the same protected focus without a
+     live filter over thousands of row pixels. */
+  background: rgb(4 6 7 / 86%);
   animation: fade-in var(--mid) var(--ease);
+  contain: strict;
 }
 
 @keyframes fade-in {
@@ -1309,13 +1393,9 @@ svg {
   border: 1px solid var(--ink-300);
   background: var(--ink-700);
   box-shadow: var(--lift-3);
-  animation: sheet-in var(--mid) var(--ease-snap);
   overflow: hidden;
-}
-
-@keyframes sheet-in {
-  from { opacity: 0; transform: translateY(12px) scale(0.985); }
-  to { opacity: 1; transform: none; }
+  contain: layout paint;
+  isolation: isolate;
 }
 
 .sheet--wide { width: min(680px, 100%); }
@@ -1348,6 +1428,7 @@ svg {
   display: grid;
   gap: var(--s4);
   align-content: start;
+  contain: layout paint;
 }
 
 .sheet__foot {
@@ -1967,10 +2048,10 @@ svg {
   z-index: 700;
   display: grid;
   place-items: center;
-  background: rgb(7 9 10 / 78%);
-  backdrop-filter: blur(2px);
+  background: rgb(7 9 10 / 88%);
   animation: fade-in 140ms var(--ease);
   pointer-events: none;
+  contain: strict;
 }
 
 .drop-veil__frame {
@@ -2018,7 +2099,8 @@ svg {
     display: none;
   }
 
-  .workspace .pane {
+  .workspace > .pane[data-side='host'],
+  .workspace > .pane[data-side='remote'] {
     grid-column: 1;
     grid-row: 1;
   }
@@ -2036,9 +2118,11 @@ svg {
     grid-template-rows: var(--bar-h) var(--bar-h) minmax(0, 1fr) 26px;
   }
 
-  .listing__grid,
-  .pane[data-cols] .listing__grid {
-    grid-template-columns: minmax(120px, 1fr) minmax(64px, max-content);
+  .listing__head,
+  .listing__grid > .row,
+  .pane[data-cols] .listing__head,
+  .pane[data-cols] .listing__grid > .row {
+    grid-template-columns: minmax(120px, 1fr) 80px;
   }
 
   .cell--mtime,

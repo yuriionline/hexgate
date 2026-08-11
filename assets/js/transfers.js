@@ -9,12 +9,38 @@
  * Both render as the same row, because the operator does not care which.
  */
 
-import { $, el, bytes, rate, duration, uid, P } from './util.js';
-import { icon, iconEl } from './icons.js';
-import { api, upload as postUpload } from './api.js';
-import { toast, toastError, status } from './ui.js';
+import { $, el, bytes, rate, duration, uid, P } from './module.php?m=util.js&v=__HEXGATE_V__';
+import { icon, iconEl } from './module.php?m=icons.js&v=__HEXGATE_V__';
+import {
+  api,
+  upload as postUpload,
+  uploadRaw,
+  uploadChunked,
+  uploadViaHeaders,
+  streamUrl,
+} from './module.php?m=api.js&v=__HEXGATE_V__';
+import * as channel from './module.php?m=channel.js&v=__HEXGATE_V__';
+import { toast, toastError, status } from './module.php?m=ui.js&v=__HEXGATE_V__';
 
 export class Transfers {
+  /**
+   * Set once this host is seen discarding multipart bodies, so the remaining
+   * files in a batch skip the doomed attempt and go straight to a raw body.
+   */
+  static rawUploads = false;
+
+  /**
+   * Set once a whole raw body is seen arriving truncated. Files then go up in
+   * pieces small enough to clear whatever limit is cutting them short.
+   */
+  static chunkedUploads = false;
+
+  /**
+   * Set once the request body is seen vanishing whole, whatever its shape.
+   * Bytes then travel base64 in headers: slower, but it arrives.
+   */
+  static headerUploads = false;
+
   constructor(app) {
     this.app = app;
     this.jobs = new Map();
@@ -216,27 +242,109 @@ export class Transfers {
     for (const item of files) {
       if (controller.signal.aborted) break;
 
-      const form = new FormData();
-      form.append('channel', pane.channel);
-      form.append('path', dir);
-      form.append('conflict', resolvedConflict);
-      form.append('file', item.file, item.file.name);
-      if (item.relativePath) form.append('relativePath', item.relativePath);
-
       const base = sent;
+      const onProgress = (loaded) => {
+        const done = base + loaded;
+        const elapsed = (performance.now() - this.jobs.get(jobId).started) / 1000;
+        this.update(jobId, {
+          done,
+          detail: `${bytes(done)} of ${bytes(totalBytes)} · ${rate(done / Math.max(elapsed, 0.2))}`,
+        });
+      };
+
+      const uploadFields = {
+        channel: pane.channel,
+        path: dir,
+        conflict: resolvedConflict,
+        ...(item.relativePath ? { relativePath: item.relativePath } : {}),
+      };
+
+      const sendRaw = () =>
+        uploadRaw('upload', {
+          file: item.file,
+          fields: uploadFields,
+          signal: controller.signal,
+          onProgress,
+        });
+
+      const sendChunked = () =>
+        uploadChunked('upload', {
+          file: item.file,
+          fields: uploadFields,
+          signal: controller.signal,
+          onProgress,
+        });
+
+      const sendViaHeaders = () =>
+        uploadViaHeaders('upload', {
+          file: item.file,
+          fields: uploadFields,
+          signal: controller.signal,
+          onProgress,
+        });
+
+      // Body truncation, not a missing file: smaller requests get under it.
+      const truncated = (err) => /part of that file|did not survive the trip/i.test(err.message || '');
+      // The body vanished entirely. Smaller pieces will not help; only a
+      // transport that puts the bytes somewhere other than the body will.
+      const bodyDropped = (err) =>
+        /never reached the server|no file arrived/i.test(err.message || '');
+
+      const sendMultipart = () => {
+        const form = new FormData();
+        form.append('channel', pane.channel);
+        form.append('path', dir);
+        form.append('conflict', resolvedConflict);
+        form.append('file', item.file, item.file.name);
+        if (item.relativePath) form.append('relativePath', item.relativePath);
+        return postUpload('upload', form, { signal: controller.signal, onProgress });
+      };
+
+      /*
+       * Transports, best first. Each is tried only when the previous one fails
+       * in a way it can actually fix, and a success is remembered so the rest
+       * of the batch starts where this file ended up.
+       */
+      const ladder = [
+        { key: null, send: sendMultipart },
+        { key: 'rawUploads', send: sendRaw },
+        { key: 'chunkedUploads', send: sendChunked },
+        { key: 'headerUploads', send: sendViaHeaders },
+      ];
+
+      const start = Transfers.headerUploads
+        ? 3
+        : Transfers.chunkedUploads
+          ? 2
+          : Transfers.rawUploads
+            ? 1
+            : 0;
 
       try {
-        await postUpload('upload', form, {
-          signal: controller.signal,
-          onProgress: (loaded) => {
-            const done = base + loaded;
-            const elapsed = (performance.now() - this.jobs.get(jobId).started) / 1000;
-            this.update(jobId, {
-              done,
-              detail: `${bytes(done)} of ${bytes(totalBytes)} · ${rate(done / Math.max(elapsed, 0.2))}`,
-            });
-          },
-        });
+        let lastError = null;
+
+        for (let step = start; step < ladder.length; step++) {
+          try {
+            await ladder[step].send();
+            if (ladder[step].key) Transfers[ladder[step].key] = true;
+            lastError = null;
+            break;
+          } catch (err) {
+            if (err.cancelled) throw err;
+            lastError = err;
+
+            // Only keep going when the next transport addresses the failure.
+            const recoverable =
+              err.multipartStripped || truncated(err) || bodyDropped(err);
+            if (!recoverable) throw err;
+
+            // A vanished body skips straight to headers: smaller pieces of a
+            // body that is discarded whole will not help.
+            if (bodyDropped(err) && step < 2) step = 2;
+          }
+        }
+
+        if (lastError) throw lastError;
         sent += item.file.size;
       } catch (err) {
         if (err.cancelled) break;
@@ -265,14 +373,211 @@ export class Transfers {
     pane.reload();
   }
 
-  /* ------------------------------------------------- server-side transfers */
+  /**
+   * Files dropped or picked from the operating system. They go to a server as
+   * an upload, or straight onto disk when the pane is this computer.
+   */
+  async acceptFiles(pane, dir, files, options = {}) {
+    const local = channel.localChannel(pane.channel);
+    if (!local) return this.uploadFiles(pane, dir, files, options);
+
+    const done = pane.busy(`Copying ${files.length} item${files.length === 1 ? '' : 's'}…`);
+    let failed = 0;
+    const failures = [];
+
+    for (const { file, relativePath } of files) {
+      try {
+        const name = relativePath || file.name;
+        await local.writeBlob(`${dir}/${name}`.replace('//', '/'), file);
+      } catch (err) {
+        failed += 1;
+        failures.push(`${file.name}: ${err.message}`);
+      }
+    }
+
+    done();
+    pane.reload({ keepSelection: false });
+
+    if (failed === 0) {
+      status(`Copied ${files.length} item${files.length === 1 ? '' : 's'} here.`, 'good');
+    } else {
+      toast(`${failed} item${failed === 1 ? '' : 's'} could not be copied.`, failures.slice(0, 3).join(' · '), 'error');
+    }
+  }
+
+  /* ------------------------------------------- this computer <-> a server */
+
+  /**
+   * Send files from the operator's machine to a server. This is the existing
+   * upload path, with folders walked in the browser first.
+   */
+  async localToRemote({ from, to, items, targetDir, move, conflict }) {
+    const local = channel.localChannel(from.channel);
+    const files = [];
+
+    for (const item of items) {
+      files.push(...(await local.collect(item.path, item.dir)));
+    }
+
+    if (files.length === 0) {
+      toast('Nothing to send.', 'That folder has no files in it.', 'info');
+      return;
+    }
+
+    await this.uploadFiles(to, targetDir, files, { conflict });
+
+    // A move only gives up the original once the copy is safely across.
+    if (move) {
+      const { failed } = await local.remove(items.map((i) => ({ path: i.path, dir: !!i.dir })));
+      if (failed.length) {
+        toast(
+          `${failed.length} item${failed.length === 1 ? '' : 's'} could not be removed.`,
+          failed[0].reason,
+          'error',
+        );
+      }
+      from.reload({ keepSelection: false });
+    }
+  }
+
+  /** Bring files down from a server onto the operator's machine. */
+  async remoteToLocal({ from, to, items, targetDir, conflict }) {
+    const local = channel.localChannel(to.channel);
+
+    let resolvedConflict = conflict;
+    if (conflict === 'ask') {
+      resolvedConflict = await this.app.resolveConflicts(
+        to,
+        targetDir,
+        items.map((i) => P.basename(i.path)),
+      );
+      if (resolvedConflict === null) return;
+    }
+
+    const controller = new AbortController();
+    const total = items.reduce((sum, i) => sum + (i.dir ? 0 : i.size || 0), 0);
+    const what = items.length === 1 ? P.basename(items[0].path) : `${items.length} items`;
+
+    const jobId = this.add({
+      kind: 'transfer',
+      label: `Saving ${what} → ${to.name}`,
+      detail: total ? `0 of ${bytes(total)}` : 'Downloading…',
+      total,
+      controller,
+    });
+
+    let done = 0;
+    let failed = 0;
+    const failures = [];
+
+    for (const item of items) {
+      if (controller.signal.aborted) break;
+
+      try {
+        if (item.dir) {
+          // A folder arrives as a ZIP; unpacking it in the browser is a
+          // different feature, so this is named rather than half-done.
+          failures.push(`${P.basename(item.path)}: folders cannot be copied here yet`);
+          failed += 1;
+          continue;
+        }
+
+        const url = streamUrl('download', { channel: from.channel, path: item.path });
+        const response = await fetch(url, { credentials: 'same-origin', signal: controller.signal });
+        if (!response.ok) throw new Error(`The server answered HTTP ${response.status}.`);
+
+        const blob = await response.blob();
+        const name = P.basename(item.path);
+        const targetPath = `${targetDir}/${name}`.replace('//', '/');
+
+        if (resolvedConflict === 'skip') {
+          const clash = await local.exists(targetDir, [name]);
+          if (clash.length) continue;
+        }
+
+        await local.writeBlob(targetPath, blob);
+        done += blob.size;
+        this.update(jobId, { done, detail: `${bytes(done)} of ${bytes(total || done)}` });
+      } catch (err) {
+        if (err.name === 'AbortError') break;
+        failed += 1;
+        failures.push(`${P.basename(item.path)}: ${err.message}`);
+      }
+    }
+
+    if (controller.signal.aborted) {
+      this.finish(jobId, 'cancelled', 'Cancelled');
+    } else if (failed === 0) {
+      this.finish(jobId, 'done', `${items.length} saved · ${bytes(done)}`);
+      status(`Saved ${items.length} item${items.length === 1 ? '' : 's'} to this computer.`, 'good');
+    } else {
+      this.finish(jobId, 'failed', `${failed} of ${items.length} failed`);
+      toast(`${failed} item${failed === 1 ? '' : 's'} could not be saved.`, failures.slice(0, 3).join(' · '), 'error');
+    }
+
+    to.reload({ keepSelection: false });
+  }
+
+  /** Copy or move inside the operator's own machine. */
+  async localToLocal({ from, to, items, targetDir, move }) {
+    const local = channel.localChannel(from.channel);
+    const jobId = this.add({
+      kind: 'transfer',
+      label: `${move ? 'Moving' : 'Copying'} ${items.length} item${items.length === 1 ? '' : 's'}`,
+      detail: 'Working…',
+      total: 0,
+    });
+
+    let failed = 0;
+    const failures = [];
+
+    for (const item of items) {
+      try {
+        const files = await local.collect(item.path, item.dir);
+        for (const { file, relativePath } of files) {
+          const name = relativePath || file.name;
+          await local.writeBlob(`${targetDir}/${name}`.replace('//', '/'), file);
+        }
+        if (move) await local.remove([{ path: item.path, dir: !!item.dir }]);
+      } catch (err) {
+        failed += 1;
+        failures.push(`${P.basename(item.path)}: ${err.message}`);
+      }
+    }
+
+    if (failed === 0) {
+      this.finish(jobId, 'done', `${items.length} item${items.length === 1 ? '' : 's'}`);
+    } else {
+      this.finish(jobId, 'failed', `${failed} of ${items.length} failed`);
+      toast('Some items could not be copied.', failures.slice(0, 3).join(' · '), 'error');
+    }
+
+    from.reload({ keepSelection: false });
+    if (to !== from) to.reload({ keepSelection: false });
+  }
 
   /**
    * Copy or move items from one pane to another (or within one) entirely on
    * the server.
+   *
+   * When either end is the operator's own machine the server cannot reach it,
+   * so those cases are handed to the browser-side paths instead.
    */
   async transfer({ from, to, items, targetDir, move = false, conflict = 'ask' }) {
     if (items.length === 0) return;
+
+    const fromLocal = channel.isLocal(from.channel);
+    const toLocal = channel.isLocal(to.channel);
+
+    if (fromLocal && toLocal) {
+      return this.localToLocal({ from, to, items, targetDir, move });
+    }
+    if (fromLocal) {
+      return this.localToRemote({ from, to, items, targetDir, move, conflict });
+    }
+    if (toLocal) {
+      return this.remoteToLocal({ from, to, items, targetDir, conflict });
+    }
 
     let resolvedConflict = conflict;
     if (conflict === 'ask') {

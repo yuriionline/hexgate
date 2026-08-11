@@ -146,6 +146,104 @@ final class Api
         ]);
     }
 
+    /**
+     * Collect one piece of a chunked upload.
+     *
+     * FTP and WebDAV cannot reliably append to a remote file, so the pieces are
+     * staged locally and written to the far end once the last one lands. The
+     * staging file is keyed to the session, so two operators cannot collide.
+     */
+    private function appendChunk(Channel $channel, string $target, $buffer, int $size, int $offset): void
+    {
+        $key = sha1(session_id() . '|' . $target);
+        $staging = sys_get_temp_dir() . '/hexgate-' . $key . '.part';
+
+        if ($offset === 0 && is_file($staging)) {
+            @unlink($staging);
+        }
+
+        $existing = is_file($staging) ? (int) filesize($staging) : 0;
+        if ($existing !== $offset) {
+            // A retry after a truncated piece resends the same offset with a
+            // smaller body. Rewind the staging file rather than refusing it.
+            if ($offset < $existing) {
+                $trim = fopen($staging, 'r+b');
+                if ($trim !== false) {
+                    ftruncate($trim, $offset);
+                    fclose($trim);
+                    $existing = $offset;
+                }
+            }
+
+            if ($existing !== $offset) {
+                @unlink($staging);
+                Response::fail(
+                    'That upload arrived out of order.',
+                    'The pieces did not line up. Try the upload again.',
+                    409,
+                );
+            }
+        }
+
+        $out = fopen($staging, $offset === 0 ? 'wb' : 'ab');
+        if ($out === false) {
+            Response::fail('The upload could not be staged.', 'PHP cannot write to its temp directory.', 500);
+        }
+
+        stream_copy_to_stream($buffer, $out);
+        fclose($out);
+
+        if ($this->request->str('last') !== '1') {
+            return;
+        }
+
+        $complete = fopen($staging, 'rb');
+        if ($complete === false) {
+            Response::fail('The staged upload could not be read back.', null, 500);
+        }
+
+        try {
+            $channel->writeFrom($target, $complete, (int) filesize($staging));
+        } finally {
+            fclose($complete);
+            @unlink($staging);
+        }
+    }
+
+    /**
+     * Name what actually happened to a raw upload body.
+     *
+     * "Only part of it arrived" is true but useless on its own: the operator
+     * cannot tell a size limit from a body another layer already consumed.
+     * These are the numbers that separate those cases.
+     */
+    private function bodyDiagnostics(int $received, int $declared): string
+    {
+        $length = $_SERVER['CONTENT_LENGTH'] ?? $_SERVER['HTTP_CONTENT_LENGTH'] ?? null;
+        $encoding = $_SERVER['HTTP_CONTENT_ENCODING'] ?? $_SERVER['HTTP_TRANSFER_ENCODING'] ?? '';
+
+        $parts = [
+            'The browser sent ' . $this->humanBytes($declared) . '.',
+            'PHP received ' . $this->humanBytes($received) . '.',
+        ];
+
+        if ($length !== null && (int) $length !== $declared) {
+            $parts[] = 'The Content-Length header said ' . $this->humanBytes((int) $length) . '.';
+        }
+        if ($encoding !== '') {
+            $parts[] = 'Transfer encoding: ' . $encoding . '.';
+        }
+
+        if ($received === 0) {
+            $parts[] = 'Something between the browser and PHP is consuming the request body.';
+        } elseif ($this->phpUploadCeiling() < $declared) {
+            $parts[] = 'PHP\'s own limit is ' . $this->humanBytes($this->phpUploadCeiling())
+                . '; raise post_max_size and upload_max_filesize.';
+        }
+
+        return implode(' ', $parts);
+    }
+
     private function phpUploadCeiling(): int
     {
         $post = $this->bytesFromIni((string) ini_get('post_max_size'));
@@ -198,11 +296,17 @@ final class Api
 
     private function connect(): void
     {
-        $protocol = $this->request->str('protocol');
-        if (!in_array($protocol, Config::get()->protocols(), true)) {
+        $protocol = strtolower(trim($this->request->str('protocol')));
+        if ($protocol === '' && isset($_GET['protocol']) && is_string($_GET['protocol'])) {
+            $protocol = strtolower(trim($_GET['protocol']));
+        }
+        $enabledProtocols = Config::get()->protocols();
+        if (!in_array($protocol, $enabledProtocols, true)) {
             Response::fail(
                 ucfirst($protocol ?: 'That protocol') . ' is switched off on this deployment.',
-                'Enable it in the protocols list in config.php.',
+                $protocol === ''
+                    ? 'The browser did not send a protocol. Hard-refresh the page and try again.'
+                    : 'Enabled protocols: ' . implode(', ', $enabledProtocols) . '.',
                 403,
             );
         }
@@ -226,6 +330,9 @@ final class Api
         if ($protocol === 'webdav') {
             if ($descriptor['url'] === '') {
                 Response::fail('A WebDAV connection needs a URL.', 'For example https://cloud.example.com/remote.php/dav/files/you', 400);
+            }
+            if ($descriptor['port'] < 0 || $descriptor['port'] > 65535) {
+                Response::fail('That port is not valid.', 'Enter a number from 1 to 65535, or leave it blank.', 400);
             }
         } elseif ($descriptor['host'] === '') {
             Response::fail('A host is required.', 'Enter the server name or IP address.', 400);
@@ -568,7 +675,15 @@ final class Api
         $channel = $this->channel();
         $dir = $this->request->str('path');
 
-        if (($_FILES['file'] ?? null) === null) {
+        // Three ways in. Normally the browser posts multipart and PHP fills
+        // $_FILES. Some shared hosts and WAF modules discard request bodies, so
+        // those clients resend the bytes as a raw body. Where the body is
+        // dropped no matter its shape, the bytes arrive base64 in a header —
+        // the same channel the text fields already survive on.
+        $raw = $this->request->str('raw') === '1';
+        $viaHeader = $this->request->str('hdr') === '1';
+
+        if (!$raw && !$viaHeader && ($_FILES['file'] ?? null) === null) {
             $limit = $this->humanBytes($this->phpUploadCeiling());
             Response::fail(
                 'No file arrived with that upload.',
@@ -578,18 +693,26 @@ final class Api
             );
         }
 
-        $file = $_FILES['file'];
-        if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
-            Response::fail(
-                'The upload did not complete.',
-                $this->uploadErrorHint((int) $file['error']),
-                400,
-            );
+        if (!$raw && !$viaHeader) {
+            $file = $_FILES['file'];
+            if (($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+                $code = (int) $file['error'];
+                // Truncation is recoverable by sending the file in pieces; the
+                // client watches for this wording and switches strategy.
+                $partial = $code === UPLOAD_ERR_PARTIAL || $code === UPLOAD_ERR_INI_SIZE;
+                Response::fail(
+                    $partial ? 'Only part of that file arrived.' : 'The upload did not complete.',
+                    $this->uploadErrorHint($code),
+                    400,
+                );
+            }
         }
 
         // A dropped folder carries its relative path in a sibling field.
         $relative = trim($this->request->str('relativePath'));
-        $name = $relative !== '' ? $relative : (string) $file['name'];
+        $name = $relative !== ''
+            ? $relative
+            : (($raw || $viaHeader) ? $this->request->str('name') : (string) $_FILES['file']['name']);
         $name = str_replace('\\', '/', $name);
 
         $parts = array_values(array_filter(
@@ -616,6 +739,119 @@ final class Api
             }
         }
 
+        // Bytes carried in a header. Slow and roughly a third larger on the
+        // wire, but it is the one channel that survives a host which discards
+        // request bodies outright — the case where empty files upload fine and
+        // everything else vanishes.
+        if ($viaHeader) {
+            $encoded = '';
+            for ($i = 0; $i < 64; ++$i) {
+                $part = $_SERVER['HTTP_X_HEXGATE_CHUNK' . ($i === 0 ? '' : $i)] ?? '';
+                if (!is_string($part) || $part === '') {
+                    break;
+                }
+                $encoded .= $part;
+            }
+
+            $bytes = $encoded === '' ? '' : (string) base64_decode(strtr($encoded, '-_', '+/'), true);
+            $size = strlen($bytes);
+            $declared = $this->request->int('size');
+
+            if ($declared !== $size) {
+                Response::fail(
+                    'That piece of the file did not survive the trip.',
+                    'The browser sent ' . $this->humanBytes($declared) . ' but '
+                        . $this->humanBytes($size) . ' arrived.',
+                    400,
+                );
+            }
+
+            $buffer = fopen('php://temp/maxmemory:' . (8 * 1024 * 1024), 'r+b');
+            fwrite($buffer, $bytes);
+            rewind($buffer);
+
+            $offset = $this->request->int('offset', -1);
+            if ($offset >= 0) {
+                $this->appendChunk($channel, $target, $buffer, $size, $offset);
+                fclose($buffer);
+
+                if ($this->request->str('last') === '1') {
+                    $entry = $channel->stat($target);
+                    Response::ok([
+                        'path' => $target,
+                        'name' => Path::basename($target),
+                        'size' => $entry?->size ?? 0,
+                        'complete' => true,
+                    ]);
+                }
+
+                Response::ok(['path' => $target, 'received' => $size, 'complete' => false]);
+            }
+
+            try {
+                $channel->writeFrom($target, $buffer, $size);
+            } finally {
+                fclose($buffer);
+            }
+
+            Response::ok(['path' => $target, 'name' => Path::basename($target), 'size' => $size]);
+        }
+
+        if ($raw) {
+            $stream = fopen('php://input', 'rb');
+            if ($stream === false) {
+                Response::fail('The upload body could not be read.', null, 500);
+            }
+
+            // Stage it so the size is known and a half-received body cannot be
+            // written to the far end as if it were complete.
+            $buffer = fopen('php://temp/maxmemory:' . (8 * 1024 * 1024), 'r+b');
+            $size = stream_copy_to_stream($stream, $buffer);
+            fclose($stream);
+
+            $declared = $this->request->int('size');
+            if ($size === false || ($declared > 0 && $size !== $declared)) {
+                fclose($buffer);
+                Response::fail(
+                    $size === 0
+                        ? 'The file never reached the server.'
+                        : 'Only part of that file arrived.',
+                    $this->bodyDiagnostics((int) $size, $declared),
+                    400,
+                );
+            }
+
+            rewind($buffer);
+
+            // A chunked upload appends; the last piece closes the file.
+            $offset = $this->request->int('offset', -1);
+            if ($offset >= 0) {
+                $this->appendChunk($channel, $target, $buffer, (int) $size, $offset);
+                fclose($buffer);
+
+                if ($this->request->str('last') === '1') {
+                    $entry = $channel->stat($target);
+                    Response::ok([
+                        'path' => $target,
+                        'name' => Path::basename($target),
+                        'size' => $entry?->size ?? 0,
+                        'complete' => true,
+                    ]);
+                }
+
+                Response::ok(['path' => $target, 'received' => (int) $size, 'complete' => false]);
+            }
+
+            try {
+                $channel->writeFrom($target, $buffer, (int) $size);
+            } finally {
+                fclose($buffer);
+            }
+
+            Response::ok(['path' => $target, 'name' => Path::basename($target), 'size' => (int) $size]);
+        }
+
+        $file = $_FILES['file'];
         $stream = fopen($file['tmp_name'], 'rb');
         if ($stream === false) {
             Response::fail('The uploaded file could not be read back.', 'PHP\'s temp directory may be full.', 500);

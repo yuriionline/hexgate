@@ -1,18 +1,12 @@
 /** The connect dialog: one sheet, protocol-aware. */
 
-import { el } from './util.js';
-import { icon, iconEl } from './icons.js';
-import { api } from './api.js';
-import { dialog } from './ui.js';
+import { el } from './module.php?m=util.js&v=__HEXGATE_V__';
+import { icon, iconEl } from './module.php?m=icons.js&v=__HEXGATE_V__';
+import { api } from './module.php?m=api.js&v=__HEXGATE_V__';
+import { dialog } from './module.php?m=ui.js&v=__HEXGATE_V__';
 
+/* Order here is the order shown in the sheet. */
 const PROTOCOLS = {
-  sftp: {
-    label: 'SFTP',
-    note: 'SSH file transfer',
-    port: 22,
-    icon: 'terminal',
-    fields: ['host', 'credentials', 'key'],
-  },
   ftp: {
     label: 'FTP',
     note: 'Plain, unencrypted',
@@ -27,14 +21,40 @@ const PROTOCOLS = {
     icon: 'shield',
     fields: ['host', 'credentials', 'ftpmode', 'tls'],
   },
+  sftp: {
+    label: 'SFTP',
+    note: 'SSH file transfer',
+    port: 22,
+    icon: 'terminal',
+    fields: ['host', 'credentials', 'key'],
+  },
   webdav: {
     label: 'WebDAV',
     note: 'HTTP-based shares',
     port: null,
     icon: 'cloud',
-    fields: ['url', 'credentials', 'tls'],
+    fields: ['url', 'port', 'credentials', 'tls'],
   },
 };
+
+/**
+ * The port a WebDAV URL will actually use: an explicit one if the operator
+ * typed it, otherwise the scheme's default. Bare hosts are treated as https,
+ * which is what the server assumes when no scheme is given.
+ */
+function portFromUrl(value) {
+  const raw = String(value || '').trim();
+  if (raw === '') return '';
+
+  const withScheme = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.port) return parsed.port;
+    return parsed.protocol === 'http:' ? '80' : '443';
+  } catch {
+    return '';
+  }
+}
 
 /**
  * Opens the connect sheet. Resolves with { channel, connection, listing } or
@@ -46,7 +66,8 @@ export function openConnectDialog({ protocols, onConnected }) {
     return Promise.resolve(null);
   }
 
-  let current = available.includes('sftp') ? 'sftp' : available[0];
+  // First available, which is the order above: FTP unless it is switched off.
+  let current = available[0];
 
   return dialog((close) => {
     const body = el('div', { style: 'display:grid;gap:var(--s4)' });
@@ -63,6 +84,7 @@ export function openConnectDialog({ protocols, onConnected }) {
     const state = {
       host: '',
       port: '',
+      webdavPort: '',
       username: '',
       password: '',
       url: '',
@@ -164,14 +186,53 @@ export function openConnectDialog({ protocols, onConnected }) {
       }
 
       if (spec.fields.includes('url')) {
+        const url = el('input', {
+          class: 'input input--mono',
+          id: 'c-url',
+          type: 'text',
+          placeholder: 'https://cloud.example.com/remote.php/dav/files/you',
+          value: state.url,
+          autocomplete: 'off',
+          spellcheck: 'false',
+        });
+        bind(url, 'url');
+
+        const port = el('input', {
+          class: 'input input--mono',
+          id: 'c-port',
+          type: 'number',
+          min: '1',
+          max: '65535',
+          value: state.webdavPort,
+          autocomplete: 'off',
+        });
+        bind(port, 'webdavPort');
+
+        // The port the connection will actually use, shown as a real number
+        // rather than the word "default". Typing a URL fills it in; editing it
+        // by hand takes over from there.
+        const showPort = () => {
+          if (state.webdavPort !== '') return;
+          port.value = portFromUrl(state.url);
+        };
+
+        url.addEventListener('input', showPort);
+        port.addEventListener('input', () => {
+          // An emptied field falls back to whatever the URL implies.
+          if (port.value === '') showPort();
+        });
+        showPort();
+
         fieldsBox.append(
-          textField('c-url', 'WebDAV URL', 'url', {
-            placeholder: 'https://cloud.example.com/remote.php/dav/files/you',
-            mono: true,
-          }),
+          el(
+            'div',
+            { class: 'grid-host-port' },
+            el('div', { class: 'field' }, el('label', { for: 'c-url', text: 'WebDAV URL' }), url),
+            el('div', { class: 'field' }, el('label', { for: 'c-port', text: 'Port' }), port),
+          ),
           el('p', {
             class: 'hint',
-            text: 'Nextcloud and ownCloud use /remote.php/dav/files/<user>. Use an app password, not your login password.',
+            text: 'The port follows the URL unless you set it yourself. Nextcloud and ownCloud usually need an app password.',
           }),
         );
       }
@@ -370,6 +431,16 @@ export function openConnectDialog({ protocols, onConnected }) {
         showError('A WebDAV URL is required.', 'For example https://cloud.example.com/remote.php/dav/files/you');
         return;
       }
+      // For WebDAV the field is authoritative: it shows a real number, and the
+      // operator may have accepted it without typing. Read what is displayed.
+      const port =
+        current === 'webdav'
+          ? state.webdavPort || portFromUrl(state.url)
+          : state.port;
+      if (port && (Number(port) < 1 || Number(port) > 65535)) {
+        showError('That port is not valid.', 'Enter a number from 1 to 65535.');
+        return;
+      }
 
       busy = true;
       submitBtn.disabled = true;
@@ -380,7 +451,7 @@ export function openConnectDialog({ protocols, onConnected }) {
         const result = await api.connect({
           protocol: current,
           host: state.host.trim(),
-          port: state.port ? Number(state.port) : spec.port || 0,
+          port: port ? Number(port) : spec.port || 0,
           username: state.username,
           password: state.password,
           privateKey: state.privateKey,

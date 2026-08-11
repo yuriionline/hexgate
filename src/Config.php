@@ -95,7 +95,14 @@ final class Config
     {
         $list = $this->value('protocols', []);
 
-        return is_array($list) ? array_values(array_map('strval', $list)) : [];
+        if (!is_array($list)) {
+            return [];
+        }
+
+        return array_values(array_unique(array_filter(array_map(
+            static fn (mixed $protocol): string => strtolower(trim((string) $protocol)),
+            $list,
+        ))));
     }
 
     public function hostRoot(): string

@@ -17,16 +17,72 @@ final class Request
     /** @return array<string,mixed> */
     private function readBody(): array
     {
-        $type = $_SERVER['CONTENT_TYPE'] ?? '';
+        $type = $_SERVER['CONTENT_TYPE'] ?? $_SERVER['HTTP_CONTENT_TYPE'] ?? '';
+        $body = [];
+
+        // A raw upload carries file bytes, not fields. Reading php://input here
+        // would consume the body before the upload handler ever sees it. A
+        // header-carried upload has no body worth parsing either.
+        if (($_GET['raw'] ?? '') === '1' || ($_GET['hdr'] ?? '') === '1') {
+            return $_GET;
+        }
 
         if (str_contains($type, 'application/json')) {
             $raw = file_get_contents('php://input') ?: '';
             $parsed = json_decode($raw, true);
+            $body = is_array($parsed) ? $parsed : [];
+        } else {
+            $body = $_POST;
 
-            return is_array($parsed) ? $parsed : [];
+            // Hosts that strip php://input still deliver $_POST; hosts that
+            // mangle individual fields still deliver the JSON envelope. Prefer
+            // real fields and fall back to the envelope for anything missing.
+            if (isset($body['__payload']) && is_string($body['__payload'])) {
+                $envelope = json_decode($body['__payload'], true);
+                unset($body['__payload']);
+                if (is_array($envelope)) {
+                    foreach ($envelope as $key => $value) {
+                        if (!array_key_exists($key, $body) || $body[$key] === '') {
+                            $body[$key] = $value;
+                        }
+                    }
+                }
+            }
         }
 
-        return $_POST;
+        // Last resort: a body-stripping proxy leaves $_POST empty as well.
+        if ($body === []) {
+            $raw = file_get_contents('php://input') ?: '';
+            if ($raw !== '') {
+                $parsed = json_decode($raw, true);
+                if (is_array($parsed)) {
+                    $body = $parsed;
+                } else {
+                    parse_str($raw, $form);
+                    $body = $form;
+                }
+            }
+        }
+
+        // Some shared-host WAFs discard POST bodies for outbound-connection
+        // forms. The browser repeats that small descriptor in a URL-safe base64
+        // header, keeping credentials out of query strings and access logs.
+        $encoded = $_SERVER['HTTP_X_HEXGATE_PAYLOAD'] ?? '';
+        if (is_string($encoded) && $encoded !== '') {
+            $encoded = strtr($encoded, '-_', '+/');
+            $encoded .= str_repeat('=', (4 - strlen($encoded) % 4) % 4);
+            $decoded = base64_decode($encoded, true);
+            $payload = is_string($decoded) ? json_decode($decoded, true) : null;
+            if (is_array($payload)) {
+                foreach ($payload as $key => $value) {
+                    if (!array_key_exists($key, $body) || $body[$key] === '') {
+                        $body[$key] = $value;
+                    }
+                }
+            }
+        }
+
+        return is_array($body) ? $body : [];
     }
 
     public function method(): string

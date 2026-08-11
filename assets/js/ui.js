@@ -1,7 +1,7 @@
 /** Toasts, dialogs and the context menu. */
 
-import { $, el, uid } from './util.js';
-import { icon, iconEl } from './icons.js';
+import { $, el, uid } from './module.php?m=util.js&v=__HEXGATE_V__';
+import { icon, iconEl } from './module.php?m=icons.js&v=__HEXGATE_V__';
 
 /* ========================================================================
    Status line

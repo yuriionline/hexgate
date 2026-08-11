@@ -1,127 +1,167 @@
-# Hexgate
+<div align="center">
 
-Hexgate is a self-hosted web file-transfer client for PHP 8.1+. It puts the
-filesystem of the machine running Hexgate beside an FTP, FTPS, SFTP, or WebDAV
-server, then lets you browse, edit, upload, download, copy, move, rename, delete,
-and change permissions without installing a desktop client.
+<img src="assets/img/mark.svg" width="72" height="72" alt="Hexgate logo">
 
-The interface is keyboard-first and supports desktop file/folder drops,
-pane-to-pane drag and drop, server-side remote transfers, streamed ZIP downloads,
-and direct text editing with syntax highlighting.
+# HEXGATE
 
-## Requirements
+**A self-hosted file manager for FTP, FTPS, SFTP and WebDAV.**
 
-- PHP 8.1 or newer
-- PHP extensions: `curl`, `json`, `mbstring`, `openssl`, `simplexml`
-- Any ordinary PHP web host
-- HTTPS for any deployment that is not strictly local
+Browse two filesystems side by side, move files between them without routing
+the bytes through your browser, and edit remote source in place.
 
-Hexgate does **not** require `ext-ftp`, `ext-ssh2`, or `ext-zip`:
+[Install](#install) · [Configuration](#configuration) · [Security](#security) · [Shortcuts](#keyboard-shortcuts)
 
-- FTP and FTPS use Hexgate's socket client.
-- SFTP uses the vendored pure-PHP `phpseclib` package.
-- ZIP files are streamed without staging the whole archive on disk.
+</div>
+
+![The Hexgate workspace: a local source folder on the left, a WebDAV release directory on the right](docs/screenshots/workspace.png)
+
+## What it is
+
+Hexgate is a single PHP folder. Upload it, open `index.php`, connect. No
+database, no build step, no package manager, no daemon, no CDN.
+
+Two panes sit side by side as equals — not "local" and "remote", but two ends of
+the same job. Amber is the machine Hexgate runs on. Teal is the far end. Every
+accent inside a pane inherits its side's colour, so you always know which
+filesystem you are about to change.
+
+Transfers between panes run on the server. An SFTP-to-WebDAV copy never touches
+your browser.
+
+## Features
+
+**Files** — upload files or whole folder trees, download a file or a streamed
+ZIP, copy and move between panes, create, rename, delete, change POSIX
+permissions, sort, filter dotfiles, preview images, audio and video.
+
+**Editing** — a CodeMirror editor with syntax highlighting, line numbers,
+bracket matching, code folding, search, and keyboard save. The language comes
+from the filename. The 4 MB default limit is configurable.
+
+**Transfers** — a dock reporting files, bytes, speed, ETA, failures and
+cancellation, for every job.
+
+## Connecting
+
+| Protocol | Authentication | Transport | Notes |
+| --- | --- | --- | --- |
+| **SFTP** | Password or private key | SSH | OpenSSH, PKCS#1 and PKCS#8 keys |
+| **FTP** | Username and password | Plain | Passive and active modes |
+| **FTPS** | Username and password | TLS | Explicit and implicit; certificate verification |
+| **WebDAV** | Basic or digest | HTTPS when the endpoint provides it | Nextcloud, ownCloud, Apache `mod_dav`, IIS, rclone |
+
+![The connection sheet, showing the WebDAV form with URL, port, and credentials](docs/screenshots/connect.png)
+
+The port field shows the number the connection will actually use and follows the
+URL as you type it. Set it yourself when the server listens somewhere else.
+
+Hexgate keeps no sockets open between requests. PHP cannot, so each request
+rebuilds the channel from a descriptor held in the session.
+
+## Editing remote files
+
+![The built-in editor showing a TypeScript file with syntax highlighting](docs/screenshots/editor.png)
+
+Open any editable file from either pane. Hexgate reads it, detects the language,
+and writes it back to the same server on save. Unsaved changes are tracked, and
+closing with edits pending asks first.
+
+## Your own computer
+
+The left pane also browses the machine your **browser** is running on, not just
+the server. Pick a folder, then work with it exactly like any other side: open,
+edit, save, create, rename, delete, and drag files across to a server.
+
+![The left pane showing a folder from the operator's own computer beside a remote server](docs/screenshots/local.png)
+
+Files stay on your machine until you move them. Nothing is uploaded merely to be
+opened or edited.
+
+> **Requires Chrome, Edge or Opera, over HTTPS or `localhost`.**
+> This uses the File System Access API, which Firefox and Safari do not
+> implement. Those browsers show an explanation and can still use Upload.
+> Copying a whole folder *down* from a server to your computer is not supported
+> yet; individual files are.
 
 ## Install
 
-1. Upload the complete `hexgate` folder to your PHP web space.
-2. Open that folder in a browser.
+**Requirements**
 
-That is all. There are no commands to run, no package manager, no database, no
-build process, and no installer. SFTP, the editor, fonts, and every browser asset
-are already bundled.
+- PHP **8.1+**
+- Extensions: `curl`, `json`, `mbstring`, `openssl`, `simplexml`
+- Any web server that runs PHP
+- HTTPS for anything network-facing
 
-For a public server, optionally copy `config.sample.php` to `config.php` and set
-an access password plus a restrictive host root. Hexgate also works without a
-`config.php` file.
+No `ext-ftp`, `ext-ssh2` or `ext-zip` needed. The FTP client, SFTP library, ZIP
+writer, editor and fonts are bundled.
 
-For a quick local-only test:
+**Steps**
 
-```sh
+1. Download or clone this repository.
+2. Upload the whole folder to your web space.
+3. Open it in a browser.
+
+```text
+https://files.example.com/hexgate/
+```
+
+Keep `assets/`, `lib/` and `src/` beside `index.php`.
+
+Locally:
+
+```bash
 php -S 127.0.0.1:8080
 ```
 
-Then open `http://127.0.0.1:8080`.
-
 ## Configuration
 
-Configuration is optional. To override the defaults, copy `config.sample.php` to
-`config.php` in the uploaded folder and edit it. The file must return an array.
+Hexgate runs with no config file. For anything network-facing, copy
+`config.sample.php` to `config.php` and lock it down before connecting real
+systems.
 
 ```php
 <?php
 
 return [
+    // The root of the "This server" pane.
     'host_root' => '/var/www',
     'host_start' => '/',
     'host_enabled' => true,
-    'gate_password' => '$2y$12$replace_this_with_a_real_password_hash',
+
+    // Plain text works. A password_hash() value is better.
+    'gate_password' => '$2y$12$replace_with_your_password_hash',
+
     'max_edit_bytes' => 4 * 1024 * 1024,
     'max_upload_bytes' => 2 * 1024 * 1024 * 1024,
     'timeout' => 20,
     'session_lifetime' => 7200,
+
     'protocols' => ['sftp', 'ftp', 'ftps', 'webdav'],
 ];
 ```
 
-Generate a password hash with:
+Generate a password hash:
 
-```sh
+```bash
 php -r "echo password_hash('choose-a-long-password', PASSWORD_DEFAULT), PHP_EOL;"
 ```
 
-### Host jail
+| Key | Default | Purpose |
+| --- | --- | --- |
+| `host_root` | `/` | Confines the host pane to one tree |
+| `host_start` | `/` | Opening path, relative to `host_root` |
+| `host_enabled` | `true` | Enables the host filesystem pane |
+| `gate_password` | `null` | Shared password required to open Hexgate |
+| `max_edit_bytes` | `4194304` | Largest file the editor will load |
+| `max_upload_bytes` | `2147483648` | Upload ceiling |
+| `timeout` | `20` | Remote network timeout, seconds |
+| `session_lifetime` | `7200` | Idle session lifetime, seconds |
+| `protocols` | all four | Protocols offered in the connect sheet |
 
-`host_root` is the root shown as **This server**. Set it to the smallest directory
-the operator needs. For example, `/var/www` exposes sites beneath that directory
-but not `/etc`, `/home`, or the rest of the host.
+### Upload limits
 
-Leaving `host_root` as `null` exposes every path the PHP process can read or
-write. This is useful for a localhost administration tool and unsafe for a
-network-facing default.
-
-Set `host_enabled` to `false` when Hexgate should only connect remote services.
-
-### Credentials and sessions
-
-Connection passwords and private keys are not stored in Hexgate configuration or
-a database. They are held in the PHP session and are removed when the session is
-locked or expires.
-
-The phrase "session-only" does not guarantee RAM-only storage: PHP commonly
-stores sessions as files. To prevent remote credentials from reaching disk,
-configure PHP to use a memory-backed session handler such as Redis and protect
-that service appropriately. This is controlled by `session.save_handler` and
-`session.save_path` in PHP, not by Hexgate.
-
-The optional `gate_password` protects the application itself with one shared
-password. It is not a multi-user account system. For an internet-reachable
-deployment, also put Hexgate behind a VPN, identity-aware proxy, or web-server
-authentication.
-
-## Web-Server Protection
-
-Keep the included `.htaccess` on Apache or `web.config` on IIS. They disable
-directory browsing and block direct HTTP access to configuration and runtime
-library folders.
-
-On Nginx or another server that ignores those files, deny direct access to
-`src/`, `lib/`, `bootstrap.php`, `config.php`, and `config.sample.php` in the
-virtual-host configuration. `index.php`, `api.php`, and `assets/` must remain
-public.
-
-## PHP Limits
-
-Browser uploads are bounded by all three values:
-
-- Hexgate's `max_upload_bytes`
-- PHP's `upload_max_filesize`
-- PHP's `post_max_size`
-
-`post_max_size` must be slightly larger than `upload_max_filesize` because a
-multipart request includes headers and form fields.
-
-Example `php.ini` values for 2 GB uploads:
+The real limit is the smallest of: `max_upload_bytes`, `upload_max_filesize`,
+`post_max_size`, and your web server or proxy body limit.
 
 ```ini
 upload_max_filesize = 2G
@@ -131,127 +171,120 @@ max_input_time = 0
 memory_limit = 256M
 ```
 
-Large transfers are streamed and do not require an equally large
-`memory_limit`. Web-server and reverse-proxy body-size and timeout limits still
-apply. For Nginx, set an appropriate `client_max_body_size`.
+Transfers are streamed, so `memory_limit` does not need to match the file size.
 
-The editor has a separate `max_edit_bytes` ceiling because editing loads the
-whole text file into the browser and PHP process.
+## Drag and drop
 
-## Connections
+- Drop files from your desktop into a pane to upload them.
+- Drop a folder to keep its structure.
+- Drag a row to the other pane to copy it.
+- Hold `Shift` while dropping across panes to move instead.
+- Drag within a pane to move into a subfolder; hold `Ctrl`/`Cmd` to copy.
 
-### SFTP
+## Keyboard shortcuts
 
-Enter the SSH host, port, username, and either a password or private key.
-OpenSSH, PKCS#1, and PKCS#8 private keys are supported. Encrypted keys require
-their passphrase.
+| Key | Action |
+| --- | --- |
+| `↑` `↓` | Move the cursor |
+| `Enter` | Open the folder or file |
+| `Backspace` | Up one level |
+| `Alt` + `←` / `→` | Back and forward |
+| `Tab` | Switch pane |
+| `A`–`Z` | Jump to a name |
+| `Shift` + click | Extend the selection |
+| `Space` | Toggle the row under the cursor |
+| `F2` | Rename |
+| `F4` | Edit |
+| `F5` | Copy to the other pane, or refresh when nothing is selected |
+| `Shift` + `F5` | Refresh both panes |
+| `F6` | Move to the other pane |
+| `F7` | New folder |
+| `F9` | Permissions |
+| `Delete` | Delete |
+| `Ctrl`/`Cmd` + `C` `X` `V` | Copy, cut, paste |
+| `Ctrl`/`Cmd` + `D` | Download |
+| `Ctrl`/`Cmd` + `H` | Show or hide dotfiles |
+| `Ctrl`/`Cmd` + `I` | Properties |
+| `Ctrl`/`Cmd` + `K` | Open the connect sheet |
+| `Ctrl`/`Cmd` + `L` | Type a path |
+| `?` | The shortcut list |
 
-Hexgate currently authenticates the server using the SSH protocol's negotiated
-host key but does not maintain a persisted `known_hosts` database. Use SFTP over
-a trusted network/VPN or place Hexgate where the target's network identity is
-already controlled.
+## On a phone
 
-### FTP and FTPS
+One pane at a time, with a Host/Remote switch in the top bar. Rows and controls
+grow for touch, and lower-priority columns drop away.
 
-Plain FTP sends credentials and data without encryption. Prefer SFTP or FTPS.
+<p align="center">
+  <img src="docs/screenshots/mobile.png" width="360" alt="Hexgate on a phone, showing a single pane with a Host and Remote switcher">
+</p>
 
-FTPS supports:
+## Security
 
-- Explicit TLS (`AUTH TLS`), normally on port 21
-- Implicit TLS, normally on port 990
-- Certificate verification, enabled by default
-- Passive mode, enabled by default
+Hexgate controls files and holds remote credentials in a PHP session. Treat it
+as an administration tool.
 
-Disable certificate verification only for a known internal server with a
-self-signed certificate. Active FTP requires an inbound data connection and is
-usually unsuitable behind NAT.
+Before putting it on a network:
 
-### WebDAV
+1. Use HTTPS.
+2. Set a hashed `gate_password`.
+3. Point `host_root` at the smallest tree that works, or disable the host pane.
+4. Keep the bundled `.htaccess` (Apache) or `web.config` (IIS).
+5. Put it behind a VPN, identity-aware proxy, or web-server login.
+6. Turn off protocols you do not use.
+7. Run PHP as a dedicated account with limited filesystem rights.
 
-Use the full DAV endpoint, not the service's normal web page. A Nextcloud URL is
-typically:
+On Nginx, or anywhere `.htaccess` and `web.config` are ignored, block HTTP access
+to:
 
 ```text
-https://cloud.example.com/remote.php/dav/files/USERNAME
+src/
+lib/
+bootstrap.php
+config.php
+config.sample.php
 ```
 
-Nextcloud and ownCloud commonly require an app password.
+Keep `index.php`, `api.php` and `assets/` reachable.
 
-## Using Hexgate
+**Sessions.** Nothing is written to a database. Passwords and private keys live
+in the PHP session until you lock Hexgate or it expires. Many PHP installs store
+sessions as files — use a memory-backed handler such as Redis if credentials must
+not touch disk.
 
-- Double-click or press `Enter` to open a folder or editable file.
-- Drag files between panes to copy. Hold `Shift` while dropping across panes to
-  move; within one pane, dragging to another folder moves by default.
-- Drop files or folders from the operating system into either pane to upload.
-- Right-click a selection for edit, transfer, download, rename, permissions,
-  properties, and delete actions.
-- Press `F5` with a selection to copy to the other pane; press `F6` to move.
-- Press `F4` to edit, `F2` to rename, `F7` for a folder, and `F9` for permissions.
-- Press `?` for the full keyboard reference.
-
-Folders and multi-file selections download as streamed ZIP archives. A single
-file downloads directly.
-
-## Protocol Differences
-
-Not every operation exists on every protocol:
-
-- WebDAV has no POSIX `chmod`; permissions are managed by the WebDAV service.
-- FTP `SITE CHMOD` is server-specific. Hexgate offers it when the server exposes
-  Unix-style modes or advertises support, but the server may still refuse it.
-- SFTP disk usage depends on the optional OpenSSH `statvfs` extension. The pane
-  simply omits its disk gauge when the server does not support it.
-- Windows/NTFS does not expose POSIX mode bits even if a test FTP/SFTP server
-  accepts a chmod request.
-
-## Security Checklist
-
-Before network deployment:
-
-- Keep the included `.htaccess` or `web.config` file. On Nginx, add equivalent
-  deny rules as described above.
-- Use HTTPS.
-- Set a hashed `gate_password`.
-- Set a restrictive `host_root`, or disable the host pane.
-- Put the application behind a VPN, reverse-proxy login, or web-server auth.
-- Prefer Redis or another memory-backed PHP session handler when remote secrets
-  must not be written to disk.
-- Disable protocols you do not use.
-- Keep PHP and cURL/OpenSSL updated.
-- Run the PHP/web-server account with only the filesystem permissions it needs.
-- Do not disable FTPS/WebDAV certificate verification outside a controlled
-  internal environment.
+**Protocols.** Plain FTP sends credentials and data in the clear; prefer SFTP or
+FTPS. Keep certificate verification on except for a known internal host. Hexgate
+keeps no SSH `known_hosts`, so use SFTP over a trusted network. WebDAV has no
+POSIX `chmod`, and FTP `SITE CHMOD` may be refused by the server.
 
 ## Architecture
 
-`Hexgate\Channel\Channel` is the common contract for the host filesystem and all
-remote protocols. The UI sends JSON or multipart requests to `api.php`.
-Each HTTP request reconstructs and connects the requested channel from the
-session descriptor; remote sockets are not held between requests.
-
-Pane-to-pane transfers run on the Hexgate server. For example, an SFTP-to-WebDAV
-copy opens both channels server-side and streams through a bounded temporary
-buffer, so the bytes do not travel through the browser.
-
-Important paths:
+One channel contract for every filesystem:
 
 ```text
-index.php                        application shell
-api.php                          JSON and streaming endpoint
-assets/                          browser application, editor and fonts
-bootstrap.php                    bundled runtime class loader
-lib/                             bundled SFTP support code
-src/Channel/                     protocol adapters
-src/Transfer/                    cross-channel copier and progress
-src/Support/ZipStream.php        streaming ZIP writer
-config.sample.php                optional deployment settings
+index.php                   application shell
+api.php                     JSON, upload, download and ZIP endpoint
+module.php                  serves browser modules with one cache stamp
+assets/                     CSS, JavaScript, editor, fonts
+assets/js/local.js          the operator's own machine, as a channel
+assets/js/channel.js        routes each call to a server or the browser
+bootstrap.php               bundled class loader
+src/Channel/                local, FTP, SFTP and WebDAV adapters
+src/Transfer/               cross-channel copy and progress
+src/Support/ZipStream.php   streamed ZIP writer
+lib/                        bundled SFTP support
+config.sample.php           optional configuration
 ```
 
-## Bundled Components
+Every request rebuilds its channel from the session descriptor. No FTP, SSH or
+WebDAV socket survives between HTTP requests.
 
-The SFTP implementation, CodeMirror editor, and fonts ship in the uploaded
-folder. Hexgate makes no CDN requests at runtime and does not need Composer.
+## Browser support
+
+Current Chrome, Edge, Firefox and Safari. Keyboard navigation, visible focus,
+reduced-motion support, touch targets and single-pane layout are all in place.
+Browsing your own computer is Chromium-only, as noted above.
 
 ## License
 
-MIT. See `LICENSE`.
+[MIT](LICENSE). Bundled libraries keep their own licenses in `lib/` and
+`assets/editor/`.
